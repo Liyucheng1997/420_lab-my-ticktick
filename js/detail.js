@@ -7,17 +7,26 @@ function shortTitle(s) {
 }
 
 function dateClass(t) {
-  if (!t.dueDate || t.status === 2) return '';
+  if (!t.dueDate || !T.isOpen(t)) return '';
   const today = U.today();
   if (t.dueDate < today) return 'overdue';
   if (t.dueDate === today) {
     if (t.dueTime) {
       const now = new Date();
-      if (t.dueTime < U.pad(now.getHours()) + ':' + U.pad(now.getMinutes())) return 'overdue';
+      if ((t.endTime || t.dueTime) < U.pad(now.getHours()) + ':' + U.pad(now.getMinutes())) return 'overdue';
     }
     return 'today';
   }
   return '';
+}
+
+/** 复选框的状态样式：完成打勾，放弃画叉 */
+function cbClass(t) {
+  return ' pri-' + t.priority + (t.status === 2 ? ' on' : t.status === -1 ? ' on wont' : '');
+}
+
+function timeText(t) {
+  return t.dueTime ? t.dueTime + (t.endTime ? '–' + t.endTime : '') : '';
 }
 
 function listDot(l) {
@@ -70,13 +79,14 @@ const Detail = {
 
   /** 只刷新非输入区域（顶部栏、标签、子任务计数、底部栏） */
   chrome(el, t) {
-    const done = t.status === 2;
+    const closed = !T.isOpen(t);
     const dc = dateClass(t);
     let dateLabel = '日期与重复';
-    if (t.dueDate) dateLabel = U.friendly(t.dueDate) + (t.dueTime ? ' ' + t.dueTime : '');
+    if (t.dueDate) dateLabel = U.friendly(t.dueDate) + (t.dueTime ? ' ' + timeText(t) : '');
     el.querySelector('.dt-top').innerHTML =
       '<button class="icon-btn only-mobile" data-act="dt-close">' + ic('arrowL', 18) + '</button>' +
-      '<button class="cb lg pri-' + t.priority + (done ? ' on' : '') + '" data-act="toggle" data-id="' + t.id + '" title="' + (done ? '标记为未完成' : '完成') + '"></button>' +
+      '<button class="cb lg' + cbClass(t) + '" data-act="toggle" data-id="' + t.id + '" title="' + (closed ? '重新打开' : '完成') + '"></button>' +
+      (t.status === -1 ? '<span class="tag-chip">已放弃</span>' : '') +
       '<span class="dt-vsep"></span>' +
       '<button class="dt-date ' + dc + (t.dueDate ? ' set' : '') + '" data-act="dt-date">' + ic('calendar', 16) + '<span>' + dateLabel + '</span>' +
       (t.repeat ? ic('repeat', 14) : '') + (t.reminder != null && t.dueDate ? ic('bell', 14) : '') + '</button>' +
@@ -171,19 +181,22 @@ function selTask() {
   return S.ui.sel && T.get(S.ui.sel);
 }
 
-function completeTask(id, done, rowEl, cbEl) {
+/** status：2 完成，-1 放弃，0 重新打开 */
+function closeTask(id, status, rowEl, cbEl) {
   const t = T.get(id);
   if (!t || t.deleted) return;
   const go = () => {
-    Undo.take();
-    const r = T.complete(id, done);
+    const u = Undo.take([id]);
+    const r = T.close(id, status);
+    if (r.copyId) u.added.push(r.copyId);
     App.refresh();
-    if (done) {
-      Sound.chime && S.settings.sound && Sound.tick();
-      toast(r.repeated ? '已完成，下一次：' + U.friendly(r.next) : '已完成「' + shortTitle(t.title) + '」', 'success', { label: '撤销', fn: Undo.restore });
-    }
+    if (!status) return;
+    const word = status === 2 ? '已完成' : '已放弃';
+    if (status === 2 && S.settings.sound) Sound.tick();
+    toast(r.repeated ? word + '，下一次：' + U.friendly(r.next) : word + '「' + shortTitle(t.title) + '」',
+      status === 2 ? 'success' : null, { label: '撤销', fn: () => Undo.restore(u) });
   };
-  if (done && rowEl) {
+  if (status === 2 && rowEl) {
     if (cbEl) cbEl.classList.add('on');
     rowEl.classList.add('completing');
     setTimeout(go, 320);
@@ -191,10 +204,10 @@ function completeTask(id, done, rowEl, cbEl) {
 }
 
 function deleteTask(id) {
-  Undo.take();
+  const u = Undo.take([id]);
   T.remove(id);
   App.refresh();
-  toast('已移到垃圾桶', null, { label: '撤销', fn: Undo.restore });
+  toast('已移到垃圾桶', null, { label: '撤销', fn: () => Undo.restore(u) });
 }
 
 Sound.tick = function () {
@@ -216,7 +229,7 @@ Sound.tick = function () {
 A.toggle = (el) => {
   const t = T.get(el.dataset.id);
   if (!t) return;
-  completeTask(t.id, t.status !== 2, el.closest('.task-row, .cal-chip, .wk-ev'), el);
+  closeTask(t.id, T.isOpen(t) ? 2 : 0, el.closest('.task-row, .cal-chip, .wk-ev'), el);
 };
 A.sel = (el, e) => {
   if (e.target.closest('button, input')) return;
@@ -262,6 +275,7 @@ A['dt-more'] = (el) => {
   Menu.open(el, [
     { label: '复制任务', icon: 'copy', fn: () => { const c = T.duplicate(t.id); S.ui.sel = c.id; App.refresh(); toast('已复制'); } },
     { label: '开始专注', icon: 'timer', fn: () => A['dt-focus']() },
+    T.isOpen(t) ? { label: '放弃任务', icon: 'ban', fn: () => closeTask(t.id, -1) } : { label: '重新打开', icon: 'restore', fn: () => closeTask(t.id, 0) },
     { sep: true },
     { label: '删除', icon: 'trash', danger: true, fn: () => deleteTask(t.id) },
   ], { align: 'right' });
@@ -323,6 +337,7 @@ function taskContextMenu(id, x, y) {
     '<div class="menu-item" data-c="tag"><span class="menu-icon">' + ic('tag', 16) + '</span><span class="menu-label">标签…</span></div>' +
     '<div class="menu-item" data-c="focus"><span class="menu-icon">' + ic('timer', 16) + '</span><span class="menu-label">开始专注</span></div>' +
     '<div class="menu-item" data-c="dup"><span class="menu-icon">' + ic('copy', 16) + '</span><span class="menu-label">复制任务</span></div>' +
+    '<div class="menu-item" data-c="wont"><span class="menu-icon">' + ic(T.isOpen(t) ? 'ban' : 'restore', 16) + '</span><span class="menu-label">' + (T.isOpen(t) ? '放弃任务' : '重新打开') + '</span></div>' +
     '<div class="menu-sep"></div>' +
     '<div class="menu-item danger" data-c="del"><span class="menu-icon">' + ic('trash', 16) + '</span><span class="menu-label">删除</span></div>' +
     '</div>');
@@ -339,6 +354,7 @@ function taskContextMenu(id, x, y) {
     else if (c === 'tag') return tagPicker(pt, t.tags, (tags) => { T.update(id, { tags }); App.refresh(); });
     else if (c === 'focus') { Pomo.setTask(id); App.go('pomo'); return; }
     else if (c === 'dup') T.duplicate(id);
+    else if (c === 'wont') return closeTask(id, T.isOpen(t) ? -1 : 0);
     else if (c === 'del') return deleteTask(id);
     App.refresh();
   });

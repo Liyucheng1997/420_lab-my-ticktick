@@ -56,8 +56,10 @@ const Pomo = {
     const p = S.pomo;
     const t = p.taskId && T.get(p.taskId);
     const min = Math.round(sec / 6) / 10;
+    const id = 'p_' + p.sessionStart; // 开着多个标签页时会各自计时到点，同一次专注只记一条
+    if (S.pomoRecords.some((r) => r.id === id)) return;
     S.pomoRecords.push({
-      id: U.uid(), taskId: p.taskId || null, title: t ? t.title : '', start: p.sessionStart, end: Date.now(),
+      id, taskId: p.taskId || null, title: t ? t.title : '', start: p.sessionStart, end: Date.now(),
       min, kind: p.mode === 'watch' ? 'watch' : 'pomo',
     });
     if (t) {
@@ -235,7 +237,7 @@ A['pm-task'] = (el) => {
   const inp = box.querySelector('input'), list = box.querySelector('.tkp-list');
   const render = () => {
     const q = inp.value.trim().toLowerCase();
-    const arr = S.tasks.filter((t) => !t.deleted && t.status !== 2 && (!q || t.title.toLowerCase().includes(q))).sort(cmpDate).slice(0, 50);
+    const arr = S.tasks.filter((t) => !t.deleted && T.isOpen(t) && (!q || t.title.toLowerCase().includes(q))).sort(cmpDate).slice(0, 50);
     list.innerHTML = '<div class="menu-item" data-id=""><span class="menu-icon">' + ic('x', 15) + '</span><span class="menu-label">不关联任务</span></div>' +
       arr.map((t) => '<div class="menu-item" data-id="' + t.id + '"><span class="menu-icon pc-' + t.priority + '">' + ic('checkSquare', 15) + '</span><span class="menu-label">' + U.esc(t.title || '无标题') + '</span>' +
         (t.dueDate ? '<span class="menu-shortcut">' + U.friendly(t.dueDate) + '</span>' : '') + '</div>').join('');

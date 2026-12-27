@@ -211,9 +211,9 @@ function sysNotify(title, body, onClick) {
 
 /* ---------- 日期选择器 ---------- */
 const DatePicker = {
-  /** val: {dueDate, dueTime, reminder, repeat}；onSave(patch) */
+  /** val: {dueDate, dueTime, endTime, reminder, repeat}；onSave(patch) */
   open(anchor, val, onSave) {
-    const v = Object.assign({ dueDate: null, dueTime: null, reminder: null, repeat: null }, val);
+    const v = Object.assign({ dueDate: null, dueTime: null, endTime: null, reminder: null, repeat: null }, val);
     let month = U.monthStart(v.dueDate || U.today());
     const el = h('<div class="dp"></div>');
     const save = (patch) => {
@@ -254,6 +254,7 @@ const DatePicker = {
         '<div class="dp-rows">' +
         '<label class="dp-row">' + ic('clock', 16) + '<span>时间</span><input type="time" class="input sm" data-f="time" value="' + (v.dueTime || '') + '">' +
         (v.dueTime ? '<button class="icon-btn sm" data-dp="ct" title="清除时间">' + ic('x', 14) + '</button>' : '') + '</label>' +
+        '<label class="dp-row" data-row="end"' + (v.dueTime ? '' : ' hidden') + '>' + ic('arrowR', 16) + '<span>结束</span><input type="time" class="input sm" data-f="end" value="' + (v.endTime || '') + '"></label>' +
         '<label class="dp-row">' + ic('bell', 16) + '<span>提醒</span><select class="input sm" data-f="rem">' + remOpts + '</select></label>' +
         '<label class="dp-row">' + ic('repeat', 16) + '<span>重复</span><select class="input sm" data-f="rep">' + repOpts + '</select></label>' +
         '</div>' +
@@ -268,7 +269,7 @@ const DatePicker = {
       else if (a === 'pm') { month = U.addMonths(month, -1); render(); }
       else if (a === 'nm') { month = U.addMonths(month, 1); render(); }
       else if (a === 'tm') { month = U.monthStart(U.today()); render(); }
-      else if (a === 'ct') { v.dueTime = null; render(); }
+      else if (a === 'ct') { v.dueTime = v.endTime = null; render(); }
       else if (a === 'q') {
         const q = b.dataset.q;
         const today = U.today();
@@ -276,11 +277,11 @@ const DatePicker = {
         let d = today;
         if (q === '1') d = U.addDays(today, 1);
         if (q === 'nw') d = U.addDays(U.weekStart(today), 7 + ((1 - S.settings.weekStart + 7) % 7));
-        save({ dueDate: d, dueTime: v.dueTime, reminder: v.reminder, repeat: v.repeat });
+        save({ dueDate: d, dueTime: v.dueTime, endTime: v.endTime, reminder: v.reminder, repeat: v.repeat });
       } else if (a === 'clear') save({ dueDate: null, dueTime: null, reminder: null, repeat: null });
       else if (a === 'ok') {
         if (!v.dueDate && (v.dueTime || v.repeat)) v.dueDate = U.today();
-        save({ dueDate: v.dueDate, dueTime: v.dueDate ? v.dueTime : null, reminder: v.dueDate ? v.reminder : null, repeat: v.dueDate ? v.repeat : null });
+        save({ dueDate: v.dueDate, dueTime: v.dueDate ? v.dueTime : null, endTime: v.dueDate ? v.endTime : null, reminder: v.dueDate ? v.reminder : null, repeat: v.dueDate ? v.repeat : null });
       }
     });
     el.addEventListener('change', (e) => {
@@ -294,8 +295,10 @@ const DatePicker = {
           const cell = el.querySelector('.dp-day[data-d="' + v.dueDate + '"]');
           if (cell) cell.classList.add('on');
         }
+        el.querySelector('[data-row="end"]').hidden = !v.dueTime;
         el.querySelector('[data-f="rem"]').value = v.reminder == null ? '' : String(v.reminder);
-      } else if (f === 'rem') v.reminder = e.target.value === '' ? null : +e.target.value;
+      } else if (f === 'end') v.endTime = e.target.value || null;
+      else if (f === 'rem') v.reminder = e.target.value === '' ? null : +e.target.value;
       else if (f === 'rep') v.repeat = e.target.value || null;
     });
     render();

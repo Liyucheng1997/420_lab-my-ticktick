@@ -22,6 +22,7 @@ function listMeta(key) {
     case 'inbox': return { name: '收集箱', filter: (t) => t.listId === 'inbox', defaults: { listId: 'inbox' }, empty: '收集箱是空的，把想到的事都先记在这里' };
     case 'all': return { name: '所有', filter: () => true, defaults: {}, empty: '还没有任务' };
     case 'done': return { name: '已完成', filter: (t) => t.status === 2 };
+    case 'wont': return { name: '已放弃', filter: (t) => t.status === -1 };
     case 'trash': return { name: '垃圾桶', filter: (t) => t.deleted };
   }
   if (key.startsWith('list:')) {
@@ -38,7 +39,7 @@ function listMeta(key) {
 function countOf(key) {
   const m = listMeta(key);
   let n = 0;
-  for (const t of S.tasks) if (!t.deleted && t.status !== 2 && m.filter(t)) n++;
+  for (const t of S.tasks) if (!t.deleted && T.isOpen(t) && m.filter(t)) n++;
   return n;
 }
 
@@ -78,6 +79,7 @@ const Sidebar = {
     }
     html += '<div class="sb-group sb-bottom">' +
       item('done', '已完成', ic('checkCircle', 18), { noCount: true }) +
+      (cur === 'wont' || S.tasks.some((t) => t.status === -1 && !t.deleted) ? item('wont', '已放弃', ic('ban', 18), { noCount: true }) : '') +
       item('trash', '垃圾桶', ic('trash', 18), { noCount: true }) + '</div>';
     el.innerHTML = html;
   },
@@ -174,7 +176,7 @@ A['tag-menu'] = (el) => {
 /* ---------- 任务行 ---------- */
 function taskRow(t, ctx) {
   ctx = ctx || {};
-  const done = t.status === 2;
+  const done = !T.isOpen(t);
   const meta = [];
   if (t.items.length) {
     const dn = t.items.filter((i) => i.done).length;
@@ -190,13 +192,13 @@ function taskRow(t, ctx) {
   if (t.dueDate) {
     meta.push('<span class="tm tm-date ' + dateClass(t) + '">' +
       (t.repeat ? ic('repeat', 12) : '') + (t.reminder != null ? ic('bell', 12) : '') +
-      (ctx.hideDate && !t.dueTime ? '' : (ctx.hideDate ? t.dueTime : U.friendly(t.dueDate) + (t.dueTime ? ' ' + t.dueTime : ''))) + '</span>');
+      U.friendly(t.dueDate) + (t.dueTime ? ' ' + timeText(t) : '') + '</span>');
   }
   return '<div class="task-row' + (S.ui.sel === t.id ? ' sel' : '') + (done ? ' done' : '') + (t.deleted ? ' deleted' : '') +
     '" data-act="sel" data-id="' + t.id + '" data-drag-id="' + t.id + '"' + (ctx.noDrop ? '' : ' data-drop="row:' + t.id + '"') + ' draggable="true">' +
     (t.deleted
-      ? '<span class="cb dis pri-' + t.priority + (done ? ' on' : '') + '"></span>'
-      : '<button class="cb pri-' + t.priority + (done ? ' on' : '') + '" data-act="toggle" data-id="' + t.id + '"></button>') +
+      ? '<span class="cb dis' + cbClass(t) + '"></span>'
+      : '<button class="cb' + cbClass(t) + '" data-act="toggle" data-id="' + t.id + '"></button>') +
     '<div class="tr-title">' + (t.title ? U.esc(t.title) : '<span class="muted">无标题</span>') + '</div>' +
     '<div class="tr-meta">' + meta.join('') + '</div>' +
     (ctx.trash
@@ -210,9 +212,10 @@ function emptyState(icon, text) {
   return '<div class="empty">' + ic(icon, 40, 1.4) + '<div>' + U.esc(text) + '</div></div>';
 }
 
+const cmpStr = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 const cmpDate = (a, b) =>
-  (a.dueDate || '9999').localeCompare(b.dueDate || '9999') ||
-  (a.dueTime || '99').localeCompare(b.dueTime || '99') ||
+  cmpStr(a.dueDate || '9999', b.dueDate || '9999') ||
+  cmpStr(a.dueTime || '99', b.dueTime || '99') ||
   b.priority - a.priority || a.order - b.order;
 
 function groupTasks(tasks, sort, key) {
@@ -245,13 +248,13 @@ function groupTasks(tasks, sort, key) {
 
 function completedFor(key, meta) {
   const today = U.today();
-  let arr = S.tasks.filter((t) => !t.deleted && t.status === 2);
+  let arr = S.tasks.filter((t) => !t.deleted && !T.isOpen(t));
   const doneDay = (t) => U.ymd(new Date(t.completedAt || 0));
   if (key === 'today') arr = arr.filter((t) => doneDay(t) === today || t.dueDate === today);
   else if (key === 'tomorrow') arr = arr.filter((t) => t.dueDate === U.addDays(today, 1));
   else if (key === 'week') arr = arr.filter((t) => doneDay(t) === today || (t.dueDate >= today && t.dueDate <= U.addDays(today, 6)));
   else arr = arr.filter(meta.filter);
-  return arr.sort((a, b) => b.completedAt - a.completedAt).slice(0, 100);
+  return arr.sort((a, b) => b.completedAt - a.completedAt);
 }
 
 function sectionHTML(key, g, ctx) {
@@ -261,14 +264,18 @@ function sectionHTML(key, g, ctx) {
   if (!g.name) return '<div class="sec" data-sec="' + g.id + '"><div class="sec-b">' + rows + '</div></div>';
   return '<div class="sec' + (col ? ' col' : '') + '" data-sec="' + g.id + '"' + (g.patch ? ' data-patch="' + U.esc(JSON.stringify(g.patch)) + '"' : '') + '>' +
     '<div class="sec-h" data-act="sec-toggle" data-k="' + U.esc(ck) + '"' + (g.patch ? ' data-drop="sec"' : '') + '>' + ic('chevD', 14) +
-    '<span>' + U.esc(g.name) + '</span><span class="cnt">' + g.tasks.length + '</span></div>' +
-    '<div class="sec-b">' + rows + '</div></div>';
+    '<span>' + U.esc(g.name) + '</span><span class="cnt">' + (g.total || g.tasks.length) + '</span>' + (g.act || '') + '</div>' +
+    '<div class="sec-b">' + rows + (!col && g.more ? g.more : '') + '</div></div>';
 }
 
 /* ---------- 列表面板 ---------- */
 const QA = { ignore: {}, preset: {} };
+const ARCHIVES = ['done', 'wont', 'trash'];
+const PAGE = 150;
 
 const ListPane = {
+  limit: PAGE,
+
   render(el) {
     const key = S.ui.list;
     const meta = listMeta(key);
@@ -276,7 +283,8 @@ const ListPane = {
       el.dataset.key = key;
       QA.ignore = {};
       QA.preset = {};
-      const canAdd = key !== 'done' && key !== 'trash';
+      const canAdd = !ARCHIVES.includes(key);
+      ListPane.limit = PAGE;
       el.innerHTML = '<div class="lp-head"></div>' +
         (canAdd ? '<div class="qa-wrap"><div class="qa">' + ic('plus', 18) +
           '<input class="qa-in" placeholder="" autocomplete="off">' +
@@ -285,6 +293,15 @@ const ListPane = {
           '</div><div class="qa-chips"></div></div>' : '') +
         '<div class="lp-body"></div>';
       if (canAdd) ListPane.bindQA(el);
+      else {
+        // 归档列表可能有几千条：先画一部分，快滚到底时再加
+        const body = el.querySelector('.lp-body');
+        body.addEventListener('scroll', () => {
+          if (!body.querySelector('.lp-more') || body.scrollTop + body.clientHeight < body.scrollHeight - 600) return;
+          ListPane.limit += PAGE;
+          body.innerHTML = ListPane.body(key, meta);
+        }, { passive: true });
+      }
     }
     const sort = S.ui.sort[key] || 'date';
     el.querySelector('.lp-head').innerHTML =
@@ -293,7 +310,7 @@ const ListPane = {
       '<div class="sp"></div>' +
       (key === 'trash'
         ? '<button class="btn btn-sm" data-act="trash-empty">清空垃圾桶</button>'
-        : key === 'done' ? '' : '<button class="icon-btn" data-act="sort-menu" title="排序：' + ({ date: '按时间', priority: '按优先级', title: '按标题', custom: '自定义' })[sort] + '">' + ic('sort', 18) + '</button>') +
+        : ARCHIVES.includes(key) ? '' : '<button class="icon-btn" data-act="sort-menu" title="排序：' + ({ date: '按时间', priority: '按优先级', title: '按标题', custom: '自定义' })[sort] + '">' + ic('sort', 18) + '</button>') +
       '<button class="icon-btn" data-act="lp-more" title="更多">' + ic('more', 18) + '</button>';
     const qi = el.querySelector('.qa-in');
     if (qi) {
@@ -309,34 +326,58 @@ const ListPane = {
     if (key === 'trash') {
       const arr = S.tasks.filter((t) => t.deleted).sort((a, b) => b.deletedAt - a.deletedAt);
       if (!arr.length) return emptyState('trash', '垃圾桶是空的');
-      return '<div class="sec"><div class="sec-b">' + arr.map((t) => taskRow(t, { trash: true, showList: true, noDrop: true })).join('') + '</div></div>';
+      return '<div class="sec"><div class="sec-b">' + arr.slice(0, ListPane.limit).map((t) => taskRow(t, { trash: true, showList: true, noDrop: true })).join('') + '</div></div>' + ListPane.moreHTML(arr.length);
     }
-    if (key === 'done') {
-      const arr = S.tasks.filter((t) => !t.deleted && t.status === 2).sort((a, b) => b.completedAt - a.completedAt);
-      if (!arr.length) return emptyState('checkCircle', '还没有完成的任务');
+    if (ARCHIVES.includes(key)) {
+      const arr = S.tasks.filter((t) => !t.deleted && meta.filter(t)).sort((a, b) => b.completedAt - a.completedAt);
+      if (!arr.length) return key === 'done' ? emptyState('checkCircle', '还没有完成的任务') : emptyState('ban', '没有放弃的任务');
       const groups = [];
-      arr.forEach((t) => {
+      arr.forEach((t, i) => {
         const d = U.ymd(new Date(t.completedAt || 0));
         let g = groups[groups.length - 1];
-        if (!g || g.id !== d) groups.push(g = { id: d, name: U.diff(d, U.today()) === 0 ? '今天' : U.diff(d, U.today()) === -1 ? '昨天' : U.dayLabel(d), tasks: [] });
+        if (!g || g.id !== d) {
+          if (i >= ListPane.limit) return;
+          const n = U.diff(d, U.today());
+          groups.push(g = { id: d, name: n === 0 ? '今天' : n === -1 ? '昨天' : U.dayLabel(d), tasks: [] });
+        }
         g.tasks.push(t);
       });
-      return groups.map((g) => sectionHTML(key, g, { showList: true, noDrop: true })).join('');
+      const shown = groups.reduce((n, g) => n + g.tasks.length, 0);
+      return groups.map((g) => sectionHTML(key, g, { showList: true, noDrop: true })).join('') + (shown < arr.length ? ListPane.moreHTML(arr.length) : '');
     }
-    const tasks = S.tasks.filter((t) => !t.deleted && t.status !== 2 && meta.filter(t));
+    const tasks = S.tasks.filter((t) => !t.deleted && T.isOpen(t) && meta.filter(t));
     const sort = S.ui.sort[key] || 'date';
     const groups = groupTasks(tasks, sort, key);
-    const ctx = { showList: !meta.list && key !== 'inbox', hideDate: false };
+    const od = groups.find((g) => g.id === 'overdue');
+    if (od) od.act = '<button class="sec-act" data-act="postpone">顺延到今天</button>';
+    const ctx = { showList: !meta.list && key !== 'inbox' };
     let html = groups.map((g) => sectionHTML(key, g, ctx)).join('');
     const done = S.settings.showCompleted ? completedFor(key, meta) : [];
     if (done.length) {
       const ck = key + '|__done';
       if (S.ui.collapsed[ck] === undefined) S.ui.collapsed[ck] = true;
-      html += sectionHTML(key, { id: '__done', name: '已完成', tasks: done }, Object.assign({ noDrop: true }, ctx));
+      html += sectionHTML(key, {
+        id: '__done', name: '已完成', tasks: done.slice(0, 100), total: done.length,
+        more: done.length > 100 ? '<button class="lp-link" data-act="nav" data-key="done">在「已完成」中查看更早的任务</button>' : '',
+      }, Object.assign({ noDrop: true }, ctx));
     }
     if (!tasks.length && !done.length) html = emptyState(key === 'today' ? 'sun' : 'checkSquare', meta.empty || '没有任务');
     else if (!tasks.length) html = '<div class="all-done">' + ic('checkCircle', 18) + '全部完成了，真棒！</div>' + html;
     return html;
+  },
+
+  /** 确保某个任务已经画出来（归档列表是分批显示的） */
+  reveal(id) {
+    const key = S.ui.list;
+    if (!ARCHIVES.includes(key) || $('.task-row[data-id="' + id + '"]')) return;
+    const t = T.get(id), meta = listMeta(key);
+    if (!t) return;
+    ListPane.limit = PAGE + S.tasks.filter((x) => !x.deleted && meta.filter(x) && x.completedAt >= t.completedAt).length;
+    $('.list-pane .lp-body').innerHTML = ListPane.body(key, meta);
+  },
+
+  moreHTML(total) {
+    return total > ListPane.limit ? '<div class="lp-more muted">共 ' + total + ' 条，继续向下滚动加载</div>' : '';
   },
 
   paintChips(el) {
@@ -381,6 +422,7 @@ const ListPane = {
         priority: p.priority != null ? p.priority : (QA.preset.priority || 0),
         dueDate: p.dueDate || QA.preset.dueDate || d.dueDate || null,
         dueTime: p.dueTime || (p.dueDate ? null : QA.preset.dueTime) || null,
+        endTime: p.dueTime || p.dueDate ? null : QA.preset.endTime || null,
         repeat: p.repeat || (p.dueDate ? null : QA.preset.repeat) || null,
         tags: Array.from(new Set([].concat(d.tags || [], p.tags))),
       };
@@ -415,7 +457,7 @@ A['qa-unignore'] = (el) => {
   $('.qa-in').focus();
 };
 A['qa-unpreset'] = (el) => {
-  if (el.dataset.k === 'dueDate') { delete QA.preset.dueDate; delete QA.preset.dueTime; delete QA.preset.repeat; delete QA.preset.reminder; }
+  if (el.dataset.k === 'dueDate') { delete QA.preset.dueDate; delete QA.preset.dueTime; delete QA.preset.endTime; delete QA.preset.repeat; delete QA.preset.reminder; }
   else delete QA.preset.priority;
   ListPane.paintChips($('.list-pane'));
 };
@@ -432,6 +474,15 @@ A['qa-pri'] = (el) => {
     ListPane.paintChips($('.list-pane'));
     $('.qa-in').focus();
   });
+};
+A.postpone = () => {
+  const today = U.today();
+  const meta = listMeta(S.ui.list);
+  const ids = S.tasks.filter((t) => !t.deleted && T.isOpen(t) && t.dueDate && t.dueDate < today && meta.filter(t)).map((t) => t.id);
+  const u = Undo.take(ids);
+  ids.forEach((id) => T.update(id, { dueDate: today }));
+  App.refresh();
+  toast('已把 ' + ids.length + ' 个任务顺延到今天', 'success', { label: '撤销', fn: () => Undo.restore(u) });
 };
 A['sec-toggle'] = (el) => {
   const k = el.dataset.k;
@@ -454,7 +505,7 @@ A['lp-more'] = (el) => {
   const key = S.ui.list;
   const meta = listMeta(key);
   const items = [];
-  if (key !== 'trash' && key !== 'done') {
+  if (!ARCHIVES.includes(key)) {
     items.push({ label: S.settings.showCompleted ? '隐藏已完成' : '显示已完成', icon: S.settings.showCompleted ? 'eyeOff' : 'eye', fn: () => { S.settings.showCompleted = !S.settings.showCompleted; App.refresh(); } });
   }
   if (meta.list) {
@@ -466,7 +517,7 @@ A['lp-more'] = (el) => {
     items.push({ label: '清除所有已完成任务', icon: 'trash', danger: true, fn: async () => {
       const ok = await Modal.confirm({ title: '把所有已完成任务移到垃圾桶？', ok: '移到垃圾桶', danger: true });
       if (!ok) return;
-      S.tasks.forEach((t) => { if (!t.deleted && t.status === 2) { t.deleted = true; t.deletedAt = Date.now(); } });
+      S.tasks.forEach((t) => { if (!t.deleted && t.status === 2) { t.deleted = true; t.deletedAt = t.modifiedAt = Date.now(); } });
       App.refresh();
     } });
   }

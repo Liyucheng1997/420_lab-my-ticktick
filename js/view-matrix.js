@@ -30,7 +30,7 @@ const MatrixView = {
         App.refresh();
       });
     }
-    const live = S.tasks.filter((t) => !t.deleted && t.status !== 2);
+    const live = S.tasks.filter((t) => !t.deleted && T.isOpen(t));
     QUADS.forEach((q) => {
       const box = root.querySelector('.mq.pc-' + q.p);
       const arr = live.filter((t) => t.priority === q.p).sort(cmpDate);

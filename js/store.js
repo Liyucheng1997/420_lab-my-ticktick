@@ -1,7 +1,9 @@
 'use strict';
-/* 数据层：所有数据保存在浏览器 localStorage */
+/* 数据层：内存里的 S 是唯一数据源，改动后增量写入 IndexedDB（只写变化的部分） */
 
-const DB_KEY = 'mytick.data.v1';
+const DB_KEY = 'mytick.data.v1'; // 旧版 localStorage 数据；IndexedDB 不可用时仍用它
+const JOURNAL_KEY = 'mytick.journal'; // 关页面时还没写完的改动
+const PING_KEY = 'mytick.ping'; // 通知其他标签页刷新
 let S = null;
 
 const PRI_LIST = [5, 3, 1, 0];
@@ -18,11 +20,11 @@ const REMIND_NAMES = { 0: '准时', 5: '提前 5 分钟', 30: '提前 30 分钟'
 const DEFAULT_SETTINGS = {
   theme: 'light', weekStart: 1,
   pomoLen: 25, shortBreak: 5, longBreak: 15, longEvery: 4, autoBreak: true,
-  showCompleted: true, sound: true,
+  showCompleted: true, calShowDone: true, sound: true,
 };
 const DEFAULT_UI = {
   view: 'tasks', list: 'today', sel: null, sort: {}, collapsed: {}, sbCollapsed: {},
-  calMode: 'month', calDate: null, habitSel: null,
+  calMode: 'month', calDate: null, habitSel: null, statRange: '30', heatMetric: 'tasks',
 };
 const DEFAULT_POMO = { mode: 'pomo', phase: 'idle', running: false, startAt: 0, elapsed: 0, duration: 0, taskId: null, cycle: 0, sessionStart: 0 };
 
@@ -30,8 +32,9 @@ function makeTask(p) {
   const now = Date.now();
   return Object.assign({
     id: U.uid(), title: '', content: '', listId: 'inbox', priority: 0,
-    dueDate: null, dueTime: null, reminder: null, repeat: null,
-    tags: [], items: [], status: 0, completedAt: null,
+    dueDate: null, dueTime: null, endTime: null, reminder: null, repeat: null, repeatDay: null,
+    tags: [], items: [], status: 0, // 0 未完成，2 已完成，-1 已放弃
+    completedAt: null,
     createdAt: now, modifiedAt: now, order: 0,
     deleted: false, deletedAt: null, pomos: 0, focusMin: 0, remindedKey: null,
   }, p);
@@ -92,11 +95,36 @@ function seedData() {
 
 const Store = {
   _timer: null,
-  load() {
+  _saved: { tasks: new Map(), kv: {} }, // 已写入数据库的内容（JSON），用来找出变化
+  _inflight: [],
+  _ls: false,
+
+  async load() {
     let d = null;
-    try { d = JSON.parse(localStorage.getItem(DB_KEY) || 'null'); } catch (e) { d = null; }
-    S = d && Array.isArray(d.tasks) ? d : seedData();
+    try {
+      await IDB.open();
+      d = await IDB.read();
+      if (d) Store.markSaved(d);
+    } catch (e) {
+      console.warn('IndexedDB 不可用，改用 localStorage', e);
+      Store._ls = true;
+    }
+    const legacy = d ? null : Store.readLegacy();
+    d = d || legacy;
+    if (d) Store.applyJournal(d);
+    S = d || seedData();
     Store.normalize();
+    if (await Store.flush() && !Store._ls) {
+      localStorage.removeItem(JOURNAL_KEY);
+      if (legacy) localStorage.removeItem(DB_KEY); // 已完整写入 IndexedDB
+      if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
+    }
+  },
+  readLegacy() {
+    try {
+      const d = JSON.parse(localStorage.getItem(DB_KEY) || 'null');
+      return d && Array.isArray(d.tasks) ? d : null;
+    } catch (e) { return null; }
   },
   normalize() {
     S.settings = Object.assign({}, DEFAULT_SETTINGS, S.settings);
@@ -107,24 +135,115 @@ const Store = {
     S.tags = S.tags || [];
     S.habits = S.habits || [];
     S.pomoRecords = S.pomoRecords || [];
+    S.meta = S.meta || {};
     S.tasks = S.tasks.map((t) => makeTask(t));
+    const ids = new Set(S.lists.map((l) => l.id));
     S.tasks.forEach((t) => {
-      if (!S.lists.find((l) => l.id === t.listId)) t.listId = 'inbox';
+      if (!ids.has(t.listId)) t.listId = 'inbox';
       t.tags.forEach(Tags.ensure);
     });
     if (S.ui.sel && !T.get(S.ui.sel)) S.ui.sel = null;
   },
   save() {
     clearTimeout(Store._timer);
-    Store._timer = setTimeout(Store.flush, 150);
+    Store._timer = setTimeout(Store.flush, 250);
   },
-  flush() {
-    clearTimeout(Store._timer);
-    try {
-      localStorage.setItem(DB_KEY, JSON.stringify(S));
-    } catch (e) {
-      if (typeof toast === 'function') toast('保存失败：浏览器存储空间不足', 'error');
+
+  markSaved(d) {
+    Store._saved = { tasks: new Map(d.tasks.map((t) => [t.id, JSON.stringify(t)])), kv: {} };
+    KV_KEYS.forEach((k) => { Store._saved.kv[k] = JSON.stringify(d[k]); });
+  },
+  /** 和上次保存的内容比较，返回变化的部分；没有变化时返回 null */
+  collect() {
+    const old = Store._saved;
+    const c = { puts: [], dels: [], kv: {}, json: new Map(), kvJson: {} };
+    const ids = new Set();
+    for (const t of S.tasks) {
+      ids.add(t.id);
+      const j = JSON.stringify(t);
+      if (old.tasks.get(t.id) !== j) { c.puts.push(t); c.json.set(t.id, j); }
     }
+    for (const id of old.tasks.keys()) if (!ids.has(id)) c.dels.push(id);
+    for (const k of KV_KEYS) {
+      const j = JSON.stringify(S[k]);
+      if (old.kv[k] !== j) { c.kv[k] = S[k]; c.kvJson[k] = j; }
+    }
+    return c.puts.length || c.dels.length || Object.keys(c.kv).length ? c : null;
+  },
+  /** 立即写入；返回是否成功 */
+  async flush() {
+    clearTimeout(Store._timer);
+    Store._timer = null;
+    if (!S) return false;
+    if (Store._ls) {
+      try {
+        localStorage.setItem(DB_KEY, JSON.stringify(S));
+        return true;
+      } catch (e) {
+        toast('保存失败：浏览器存储空间不足', 'error');
+        return false;
+      }
+    }
+    const c = Store.collect();
+    if (!c) return true;
+    c.json.forEach((j, id) => Store._saved.tasks.set(id, j));
+    c.dels.forEach((id) => Store._saved.tasks.delete(id));
+    Object.assign(Store._saved.kv, c.kvJson);
+    Store._inflight.push(c);
+    try {
+      await IDB.write(c);
+      Store._inflight = Store._inflight.filter((x) => x !== c);
+      // 只切换界面状态时不用打扰其他标签页
+      if (c.puts.length || c.dels.length || Object.keys(c.kv).some((k) => k !== 'ui')) localStorage.setItem(PING_KEY, U.uid());
+      return true;
+    } catch (e) {
+      Store._inflight = Store._inflight.filter((x) => x !== c);
+      Store._saved = { tasks: new Map(), kv: {} }; // 下次保存时全部重写
+      toast('保存失败：' + ((e && e.message) || '无法写入浏览器数据库'), 'error');
+      return false;
+    }
+  },
+
+  /** 关页面时 IndexedDB 来不及写完，把未落盘的改动同步记到 localStorage，下次打开时补上 */
+  journal() {
+    if (!S || Store._ls || (!Store._timer && !Store._inflight.length)) return;
+    const c = Store.collect();
+    const list = Store._inflight.concat(c || []).map((x) => ({ puts: x.puts, dels: x.dels, kv: x.kv }));
+    if (!list.length) return;
+    try { localStorage.setItem(JOURNAL_KEY, JSON.stringify(list)); } catch (e) { /* 改动太大放不下，只能依赖 IndexedDB */ }
+    Store.flush().then((ok) => { if (ok) localStorage.removeItem(JOURNAL_KEY); });
+  },
+  applyJournal(d) {
+    let list = null;
+    try { list = JSON.parse(localStorage.getItem(JOURNAL_KEY) || 'null'); } catch (e) { /* 忽略 */ }
+    if (!Array.isArray(list)) return;
+    const map = new Map(d.tasks.map((t) => [t.id, t]));
+    list.forEach((c) => {
+      c.puts.forEach((t) => {
+        const cur = map.get(t.id);
+        if (!cur || cur.modifiedAt <= t.modifiedAt) map.set(t.id, t);
+      });
+      c.dels.forEach((id) => map.delete(id));
+      Object.assign(d, c.kv);
+    });
+    d.tasks = Array.from(map.values());
+  },
+
+  /** 其他标签页改了数据：重新读取，保留本页的界面状态 */
+  async reload() {
+    if (Store._ls) {
+      const d = Store.readLegacy();
+      if (d) { S = Object.assign(d, { ui: S.ui }); Store.normalize(); }
+      return;
+    }
+    if (Store._timer) await Store.flush();
+    const d = await IDB.read();
+    if (!d) return;
+    const ui = S.ui;
+    Store.markSaved(d);
+    S = d;
+    S.ui = ui;
+    Store.normalize();
   },
 };
 
@@ -143,42 +262,53 @@ const T = {
     t.tags.forEach(Tags.ensure);
     return t;
   },
+  isOpen: (t) => t.status === 0,
   update(id, patch) {
     const t = T.get(id);
     if (!t) return null;
+    // 只改开始时间时，结束时间跟着平移，保持时长不变
+    if (patch.dueTime && t.dueTime && t.endTime && !('endTime' in patch)) {
+      const end = U.mins(patch.dueTime) + U.mins(t.endTime) - U.mins(t.dueTime);
+      patch = Object.assign({ endTime: U.fromMins(Math.min(end, 1439)) }, patch);
+    }
+    if ('dueDate' in patch || 'repeat' in patch) t.repeatDay = null;
     Object.assign(t, patch);
     t.modifiedAt = Date.now();
     if ('dueDate' in patch || 'dueTime' in patch || 'reminder' in patch) t.remindedKey = null;
     if (!t.dueDate) { t.dueTime = null; t.repeat = null; }
+    if (!t.dueTime || (t.endTime && t.endTime <= t.dueTime)) t.endTime = null;
     if (patch.tags) patch.tags.forEach(Tags.ensure);
     return t;
   },
-  /** 完成 / 取消完成。重复任务会生成一条已完成记录，并把原任务顺延到下一次 */
-  complete(id, done = true) {
+  /** 结束任务：status 2 = 完成，-1 = 放弃，0 = 重新打开。
+   *  重复任务会留下一条记录，并把原任务顺延到下一次 */
+  close(id, status) {
     const t = T.get(id);
     if (!t) return null;
-    if (done && t.status !== 2 && t.repeat && t.dueDate) {
+    if (status && T.isOpen(t) && t.repeat && t.dueDate) {
       const copy = makeTask(Object.assign(JSON.parse(JSON.stringify(t)), {
-        id: U.uid(), status: 2, completedAt: Date.now(), repeat: null, repeatFrom: t.id,
+        id: U.uid(), status, completedAt: Date.now(), repeat: null, repeatFrom: t.id,
       }));
       S.tasks.push(copy);
-      let next = nextRepeat(t.dueDate, t.repeat);
+      const day = t.repeatDay || +t.dueDate.slice(8);
+      let next = nextRepeat(t.dueDate, t.repeat, day);
       const today = U.today();
-      while (next < today) next = nextRepeat(next, t.repeat);
+      while (next < today) next = nextRepeat(next, t.repeat, day);
       t.dueDate = next;
+      t.repeatDay = day;
       t.items.forEach((i) => { i.done = false; });
       t.remindedKey = null;
       t.modifiedAt = Date.now();
-      return { repeated: true, next };
+      return { repeated: true, next, copyId: copy.id };
     }
-    t.status = done ? 2 : 0;
-    t.completedAt = done ? Date.now() : null;
+    t.status = status;
+    t.completedAt = status ? Date.now() : null;
     t.modifiedAt = Date.now();
     return { repeated: false };
   },
   remove(id) {
     const t = T.get(id);
-    if (t) { t.deleted = true; t.deletedAt = Date.now(); }
+    if (t) { t.deleted = true; t.deletedAt = t.modifiedAt = Date.now(); }
     if (S.ui.sel === id) S.ui.sel = null;
   },
   restore(id) {
@@ -186,6 +316,7 @@ const T = {
     if (!t) return;
     t.deleted = false;
     t.deletedAt = null;
+    t.modifiedAt = Date.now();
     if (!S.lists.find((l) => l.id === t.listId)) t.listId = 'inbox';
   },
   purge(id) {
@@ -209,7 +340,8 @@ const T = {
   },
 };
 
-function nextRepeat(date, rep) {
+/** day：每月 / 每年重复的原定日期。31 号的任务到 2 月落在 28 号，3 月要回到 31 号 */
+function nextRepeat(date, rep, day) {
   switch (rep) {
     case 'daily': return U.addDays(date, 1);
     case 'weekday': {
@@ -218,10 +350,15 @@ function nextRepeat(date, rep) {
       return d;
     }
     case 'weekly': return U.addDays(date, 7);
-    case 'monthly': return U.addMonths(date, 1);
-    case 'yearly': return U.addMonths(date, 12);
+    case 'monthly': return onDay(U.addMonths(date, 1), day);
+    case 'yearly': return onDay(U.addMonths(date, 12), day);
   }
   return U.addDays(date, 1);
+}
+function onDay(date, day) {
+  if (!day) return date;
+  const [y, m] = date.split('-').map(Number);
+  return date.slice(0, 8) + U.pad(Math.min(day, new Date(y, m, 0).getDate()));
 }
 
 /* ---------- 清单 ---------- */
@@ -239,6 +376,7 @@ const L = {
       if (t.listId === id) {
         t.listId = 'inbox';
         if (!t.deleted) { t.deleted = true; t.deletedAt = Date.now(); }
+        t.modifiedAt = Date.now();
       }
     });
     S.lists = S.lists.filter((l) => l.id !== id);
@@ -270,12 +408,14 @@ const Tags = {
 
 /* ---------- 撤销 ---------- */
 const Undo = {
-  snap: null,
-  take() { Undo.snap = JSON.stringify(S.tasks); },
-  restore() {
-    if (!Undo.snap) return;
-    S.tasks = JSON.parse(Undo.snap);
-    Undo.snap = null;
+  /** 记下这几个任务的现状，之后只还原它们，不影响期间的其他修改 */
+  take(ids) {
+    return { before: ids.map((id) => JSON.parse(JSON.stringify(T.get(id)))), added: [] };
+  },
+  restore(u) {
+    const old = new Map(u.before.map((t) => [t.id, t]));
+    const drop = new Set(u.added);
+    S.tasks = S.tasks.filter((t) => !drop.has(t.id)).map((t) => (old.has(t.id) ? Object.assign(old.get(t.id), { modifiedAt: Date.now() }) : t));
     App.refresh();
   },
 };

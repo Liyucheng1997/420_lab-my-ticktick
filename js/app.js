@@ -7,14 +7,15 @@ const VIEWS = {
   matrix: { name: '四象限', icon: 'grid', view: () => MatrixView },
   pomo: { name: '番茄专注', icon: 'timer', view: () => PomoView },
   habits: { name: '习惯打卡', icon: 'target', view: () => HabitsView },
+  stats: { name: '统计', icon: 'chart', view: () => StatsView },
 };
 
 const App = {
   _raf: 0,
   dragId: null,
 
-  init() {
-    Store.load();
+  async init() {
+    await Store.load();
     App.applyTheme();
     App.bind();
     App.render();
@@ -24,14 +25,13 @@ const App = {
     // 跨天时刷新“今天”
     let day = U.today();
     setInterval(() => { if (U.today() !== day) { day = U.today(); App.refresh(); } }, 60000);
-    window.addEventListener('beforeunload', Store.flush);
+    window.addEventListener('pagehide', Store.journal);
     document.addEventListener('visibilitychange', () => { if (document.hidden) Store.flush(); });
     window.addEventListener('storage', (e) => {
-      if (e.key === DB_KEY && e.newValue) {
-        try { S = JSON.parse(e.newValue); Store.normalize(); App.render(); } catch (err) { /* 忽略 */ }
-      }
+      if (e.key === PING_KEY || (Store._ls && e.key === DB_KEY)) Store.reload().then(App.render).catch(() => {});
     });
     matchMedia('(prefers-color-scheme: dark)').addEventListener('change', App.applyTheme);
+    LocalImport.check();
   },
 
   refresh() {
@@ -78,6 +78,7 @@ const App = {
     let th = S.settings.theme;
     if (th === 'auto') th = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
     document.documentElement.dataset.theme = th;
+    try { localStorage.setItem('mytick.theme', S.settings.theme); } catch (e) { /* 忽略 */ } // 供 index.html 提前读取
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.content = th === 'dark' ? '#000000' : '#f5f5f7';
   },
@@ -166,13 +167,19 @@ const App = {
       } else if ((e.key === 'Delete' || e.key === 'Backspace') && S.ui.sel) {
         const t = T.get(S.ui.sel);
         if (t && !t.deleted) { e.preventDefault(); deleteTask(t.id); }
-      } else if (e.key >= '1' && e.key <= '5' && !e.shiftKey) {
+      } else if (e.key >= '1' && e.key <= '6' && !e.shiftKey) {
         const k = Object.keys(VIEWS)[+e.key - 1];
         if (k) App.go(k);
       }
     });
 
-    window.addEventListener('resize', () => Pop.close());
+    let rt = null;
+    window.addEventListener('resize', () => {
+      Pop.close();
+      if (S.ui.view !== 'calendar') return;
+      clearTimeout(rt);
+      rt = setTimeout(App.render, 120); // 月视图按格子高度决定显示几条
+    });
   },
 
   clearDrop() {
@@ -195,7 +202,8 @@ const App = {
     else if (d === 'today') { T.update(id, { dueDate: today }); msg = '已改到今天'; }
     else if (d === 'tomorrow') { T.update(id, { dueDate: U.addDays(today, 1) }); msg = '已改到明天'; }
     else if (d === 'week') { if (!t.dueDate || t.dueDate > U.addDays(today, 6)) T.update(id, { dueDate: today }); }
-    else if (d === 'done') { if (t.status !== 2) return completeTask(id, true); }
+    else if (d === 'done') { if (t.status !== 2) return closeTask(id, 2); }
+    else if (d === 'wont') { if (t.status !== -1) return closeTask(id, -1); }
     else if (d === 'trash') return deleteTask(id);
     else if (d.startsWith('date:')) T.update(id, { dueDate: d.slice(5), deleted: false });
     else if (d.startsWith('slot:')) {
@@ -234,7 +242,7 @@ const App = {
     const now = Date.now();
     let changed = false;
     for (const t of S.tasks) {
-      if (t.deleted || t.status === 2 || !t.dueDate || t.reminder == null) continue;
+      if (t.deleted || !T.isOpen(t) || !t.dueDate || t.reminder == null) continue;
       const [y, m, d] = t.dueDate.split('-').map(Number);
       const [hh, mm] = (t.dueTime || '09:00').split(':').map(Number);
       const fire = new Date(y, m - 1, d, hh, mm).getTime() - t.reminder * 60000;
@@ -284,17 +292,19 @@ A.search = () => {
         results = [];
         if (!q) {
           res.innerHTML = '<div class="search-tip">' +
-            '<p><kbd>Ctrl</kbd> <kbd>K</kbd> 或 <kbd>/</kbd> 打开搜索</p><p><kbd>N</kbd> 新建任务　<kbd>1</kbd>–<kbd>5</kbd> 切换模块</p>' +
+            '<p><kbd>Ctrl</kbd> <kbd>K</kbd> 或 <kbd>/</kbd> 打开搜索</p><p><kbd>N</kbd> 新建任务　<kbd>1</kbd>–<kbd>6</kbd> 切换模块</p>' +
             '<p><kbd>Delete</kbd> 删除选中任务　<kbd>Esc</kbd> 关闭面板</p></div>';
           return;
         }
         S.lists.forEach((l) => { if (l.name.toLowerCase().includes(q)) results.push({ kind: 'nav', key: l.id === 'inbox' ? 'inbox' : 'list:' + l.id, html: listDot(l) + '<span class="sr-t">' + hl(l.name, q) + '</span><span class="sr-k">清单</span>' }); });
         Tags.all().forEach((g) => { if (g.name.toLowerCase().includes(q)) results.push({ kind: 'nav', key: 'tag:' + g.name, html: ic('hash', 15) + '<span class="sr-t">' + hl(g.name, q) + '</span><span class="sr-k">标签</span>' }); });
-        S.tasks.filter((t) => !t.deleted).forEach((t) => {
+        const hits = S.tasks.filter((t) => !t.deleted && (t.title.toLowerCase().includes(q) || t.content.toLowerCase().includes(q) || t.items.some((i) => i.title.toLowerCase().includes(q))))
+          .sort((a, b) => T.isOpen(b) - T.isOpen(a) || (T.isOpen(a) ? cmpDate(a, b) : b.completedAt - a.completedAt));
+        const total = results.length + hits.length;
+        hits.slice(0, 60).forEach((t) => {
           const inT = t.title.toLowerCase().includes(q);
           const sub = t.items.find((i) => i.title.toLowerCase().includes(q));
           const inC = t.content.toLowerCase().includes(q);
-          if (!inT && !sub && !inC) return;
           let extra = '';
           if (!inT && sub) extra = '子任务：' + hl(sub.title, q);
           else if (!inT && inC) {
@@ -303,16 +313,14 @@ A.search = () => {
             extra = hl(s, q);
           }
           results.push({
-            kind: 'task', id: t.id, done: t.status === 2,
-            html: '<span class="cb sm pri-' + t.priority + (t.status === 2 ? ' on' : '') + '"></span><span class="sr-t' + (t.status === 2 ? ' done' : '') + '">' + hl(t.title || '无标题', q) +
+            kind: 'task', id: t.id,
+            html: '<span class="cb sm' + cbClass(t) + '"></span><span class="sr-t' + (T.isOpen(t) ? '' : ' done') + '">' + hl(t.title || '无标题', q) +
               (extra ? '<small>' + extra + '</small>' : '') + '</span><span class="sr-k">' + U.esc(T.listOf(t).name) + (t.dueDate ? ' · ' + U.friendly(t.dueDate) : '') + '</span>',
           });
         });
-        results.sort((a, b) => (a.kind === 'nav' ? 0 : 1) - (b.kind === 'nav' ? 0 : 1) || (a.done ? 1 : 0) - (b.done ? 1 : 0));
-        results = results.slice(0, 60);
         idx = Math.min(idx, Math.max(0, results.length - 1));
         res.innerHTML = results.length
-          ? results.map((r, i) => '<div class="sr' + (i === idx ? ' on' : '') + '" data-i="' + i + '">' + r.html + '</div>').join('')
+          ? results.map((r, i) => '<div class="sr' + (i === idx ? ' on' : '') + '" data-i="' + i + '">' + r.html + '</div>').join('') + (total > results.length ? '<div class="search-more muted">共 ' + total + ' 条结果，输入更多字可以缩小范围</div>' : '')
           : '<div class="empty sm">' + ic('search', 32, 1.4) + '<div>没有找到相关内容</div></div>';
       };
       const open = (r) => {
@@ -322,11 +330,12 @@ A.search = () => {
         else {
           const t = T.get(r.id);
           S.ui.view = 'tasks';
-          if (!listMeta(S.ui.list).filter(t) || t.status === 2) S.ui.list = t.status === 2 ? 'done' : (t.listId === 'inbox' ? 'inbox' : 'list:' + t.listId);
+          if (!listMeta(S.ui.list).filter(t) || !T.isOpen(t)) S.ui.list = !T.isOpen(t) ? (t.status === 2 ? 'done' : 'wont') : (t.listId === 'inbox' ? 'inbox' : 'list:' + t.listId);
           S.ui.sel = r.id;
         }
         App.refresh();
         requestAnimationFrame(() => {
+          if (r.kind === 'task') ListPane.reveal(r.id);
           const row = $('.task-row[data-id="' + r.id + '"]');
           if (row) { row.scrollIntoView({ block: 'center' }); row.classList.add('flash'); }
         });
@@ -378,9 +387,10 @@ A.settings = () => {
       '<div class="set-row"><span>系统通知 <small class="muted">' + permText + '</small></span>' +
       (perm === 'default' ? '<button class="btn btn-sm" data-s="perm">允许通知</button>' : '<button class="btn btn-sm" data-s="test">测试提醒</button>') + '</div>' +
       '<div class="set-sec">数据</div>' +
-      '<div class="set-row"><span>数据只保存在这台电脑的浏览器里，建议定期导出备份</span></div>' +
+      '<div class="set-row"><span>数据只保存在这台电脑的浏览器里，建议定期导出备份' +
+      (S.meta.ticktickAt ? '<br><small class="muted" style="margin:0">滴答清单数据截至 ' + U.friendly(U.ymd(new Date(S.meta.ticktickAt))) + ' ' + U.hm(S.meta.ticktickAt) + '</small>' : '') + '</span></div>' +
       '<div class="set-btns"><button class="btn btn-sm" data-s="export">' + ic('download', 15) + '导出备份</button>' +
-      '<button class="btn btn-sm" data-s="import">' + ic('upload', 15) + '导入备份</button>' +
+      '<button class="btn btn-sm" data-s="import">' + ic('upload', 15) + '导入备份 / 滴答清单数据</button>' +
       '<button class="btn btn-sm btn-danger" data-s="reset">清空所有数据</button></div>' +
       '<div class="set-about muted">我的滴答清单 · 网页版 · 共 ' + S.tasks.filter((t) => !t.deleted).length + ' 个任务、' + S.lists.length + ' 个清单、' + S.habits.length + ' 个习惯</div>' +
       '</div>',
@@ -421,16 +431,19 @@ A.settings = () => {
             try {
               const d = JSON.parse(await file.text());
               if (!d || !Array.isArray(d.tasks)) throw new Error('格式不正确');
+              if (d.source === 'ticktick') {
+                const yes = await Modal.confirm({ title: '导入滴答清单数据？', msg: '共 ' + d.tasks.length + ' 个任务。会合并进来，你在网页里新建的内容会保留。', ok: '导入', icon: 'upload' });
+                if (!yes) return;
+                m.close();
+                await importTickTick(d);
+                return;
+              }
               const ok = await Modal.confirm({ title: '导入备份？', msg: '导入会覆盖当前全部数据（' + d.tasks.length + ' 个任务）。', ok: '覆盖导入', danger: true, icon: 'upload' });
               if (!ok) return;
               S = d;
               Store.normalize();
-              Store.flush();
               m.close();
-              App.applyTheme();
-              $('#view').dataset.view = '';
-              App.render();
-              toast('导入成功', 'success');
+              await finishImport('导入成功');
             } catch (err) {
               toast('导入失败：' + err.message, 'error');
             }

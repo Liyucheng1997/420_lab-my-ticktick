@@ -56,7 +56,19 @@ const HabitsView = {
     root.querySelector('.hb-pane').innerHTML =
       '<div class="lp-head"><h1>习惯打卡</h1><div class="sp"></div><button class="btn btn-primary btn-sm" data-act="hb-add">' + ic('plus', 15) + '新建习惯</button></div>' +
       week + '<div class="hb-list">' + list + '</div>';
-    HabitsView.detail(root.querySelector('.hb-detail'));
+    const dt = root.querySelector('.hb-detail');
+    if (!dt.dataset.bound) {
+      dt.dataset.bound = '1';
+      dt.addEventListener('input', (e) => {
+        const hb = H.get(S.ui.habitSel), d = e.target.dataset.note;
+        if (!hb || !d) return;
+        hb.notes = hb.notes || {};
+        if (e.target.value.trim()) hb.notes[d] = e.target.value;
+        else delete hb.notes[d];
+        Store.save();
+      });
+    }
+    HabitsView.detail(dt);
   },
 
   detail(el) {
@@ -69,7 +81,6 @@ const HabitsView = {
     const ms = habitMonth;
     const start = U.weekStart(ms);
     const md = U.toDate(ms);
-    const dim = new Date(md.getFullYear(), md.getMonth() + 1, 0).getDate();
     let dueN = 0, doneN = 0;
     let cells = '';
     for (let i = 0; i < 7; i++) cells += '<span class="dp-wd">' + U.WD[(S.settings.weekStart + i) % 7] + '</span>';
@@ -100,8 +111,17 @@ const HabitsView = {
       '<button class="icon-btn sm" data-act="hb-month" data-d="1">' + ic('chevR', 16) + '</button></span></div>' +
       '<div class="dp-grid hbc-grid">' + cells + '</div>' +
       '<div class="hbc-tip muted">点击日期可以补打卡或取消打卡</div></div>' +
+      HabitsView.notes(hb) +
       '</div>';
-    void dim;
+  },
+
+  /** 打卡日志：每天可以写一段文字 */
+  notes(hb) {
+    const notes = hb.notes || {};
+    const days = Object.keys(notes).sort().reverse();
+    return '<div class="hbn"><div class="card-title">日志</div>' +
+      '<textarea class="input hbn-in" rows="2" data-note="' + habitDay + '" placeholder="记录' + (habitDay === U.today() ? '今天' : U.md(habitDay)) + '的情况">' + U.esc(notes[habitDay] || '') + '</textarea>' +
+      days.filter((d) => d !== habitDay).map((d) => '<div class="hbn-item"><span>' + U.dayLabel(d) + '</span><p>' + U.esc(notes[d]) + '</p></div>').join('') + '</div>';
   },
 };
 

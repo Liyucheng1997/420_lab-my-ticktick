@@ -77,7 +77,15 @@ const U = {
     const wd = '周' + U.WD[U.dow(s)];
     if (n === 0) return '今天 · ' + wd;
     if (n === 1) return '明天 · ' + wd;
-    return U.md(s) + ' · ' + wd;
+    const y = s.slice(0, 4);
+    return (y === U.today().slice(0, 4) ? '' : y + '年') + U.md(s) + ' · ' + wd;
+  },
+  /** 'HH:MM' 与分钟数互转 */
+  mins(t) {
+    return +t.slice(0, 2) * 60 + +t.slice(3);
+  },
+  fromMins(n) {
+    return U.pad(Math.floor(n / 60)) + ':' + U.pad(n % 60);
   },
   hm(ts) {
     const d = new Date(ts);

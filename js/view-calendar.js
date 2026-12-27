@@ -8,25 +8,26 @@ function tasksInRange(from, to) {
   const map = {};
   const push = (d, t, ghost) => { (map[d] = map[d] || []).push({ t, ghost }); };
   for (const t of S.tasks) {
-    if (t.deleted || !t.dueDate) continue;
+    if (t.deleted || !t.dueDate || (!T.isOpen(t) && !S.settings.calShowDone)) continue;
     if (t.dueDate >= from && t.dueDate <= to) push(t.dueDate, t, false);
-    if (t.repeat && t.status !== 2) {
-      let d = nextRepeat(t.dueDate, t.repeat);
+    if (t.repeat && T.isOpen(t)) {
+      const day = t.repeatDay || +t.dueDate.slice(8);
+      let d = nextRepeat(t.dueDate, t.repeat, day);
       let guard = 0;
       while (d <= to && guard++ < 400) {
         if (d >= from) push(d, t, true);
-        d = nextRepeat(d, t.repeat);
+        d = nextRepeat(d, t.repeat, day);
       }
     }
   }
   Object.values(map).forEach((arr) => arr.sort((a, b) =>
-    (a.t.status === 2) - (b.t.status === 2) || (a.t.dueTime || '99').localeCompare(b.t.dueTime || '99') || b.t.priority - a.t.priority));
+    T.isOpen(b.t) - T.isOpen(a.t) || cmpStr(a.t.dueTime || '99', b.t.dueTime || '99') || b.t.priority - a.t.priority || a.t.order - b.t.order));
   return map;
 }
 
 function calChip(o) {
   const t = o.t;
-  return '<div class="cal-chip pri-' + t.priority + (t.status === 2 ? ' done' : '') + (o.ghost ? ' ghost' : '') + (S.ui.sel === t.id ? ' sel' : '') +
+  return '<div class="cal-chip pri-' + t.priority + (T.isOpen(t) ? '' : ' done') + (o.ghost ? ' ghost' : '') + (S.ui.sel === t.id ? ' sel' : '') +
     '" data-act="sel" data-id="' + t.id + '"' + (o.ghost ? '' : ' data-drag-id="' + t.id + '" draggable="true"') + ' title="' + U.esc(t.title) + '">' +
     (t.dueTime ? '<span class="cc-time">' + t.dueTime + '</span>' : '') + '<span class="cc-title">' + U.esc(t.title || '无标题') + '</span></div>';
 }
@@ -52,6 +53,7 @@ const CalView = {
       '<h1>' + title + '</h1><div class="sp"></div>' +
       '<div class="seg"><button class="' + (mode === 'month' ? 'active' : '') + '" data-act="cal-mode" data-m="month">月</button>' +
       '<button class="' + (mode === 'week' ? 'active' : '') + '" data-act="cal-mode" data-m="week">周</button></div>' +
+      '<button class="icon-btn" data-act="cal-done" title="' + (S.settings.calShowDone ? '隐藏已完成' : '显示已完成') + '">' + ic(S.settings.calShowDone ? 'eye' : 'eyeOff', 18) + '</button>' +
       '<button class="btn btn-sm" data-act="cal-today">今天</button>' +
       '<button class="icon-btn" data-act="cal-nav" data-d="-1" title="上一页">' + ic('chevL', 18) + '</button>' +
       '<button class="icon-btn" data-act="cal-nav" data-d="1" title="下一页">' + ic('chevR', 18) + '</button>';
@@ -60,13 +62,13 @@ const CalView = {
     const keep = sc ? sc.scrollTop : null;
     const wasMode = body.dataset.mode;
     body.dataset.mode = mode;
-    body.innerHTML = mode === 'month' ? CalView.month(anchor) : CalView.week(anchor);
+    body.innerHTML = mode === 'month' ? CalView.month(anchor, body.clientHeight) : CalView.week(anchor);
     const ns = body.querySelector('.wk-scroll');
     if (ns) ns.scrollTop = keep != null && wasMode === 'week' ? keep : 7.5 * HOUR_H;
     Detail.render(root.querySelector('.detail'));
   },
 
-  month(anchor) {
+  month(anchor, height) {
     const ms = U.monthStart(anchor);
     const start = U.weekStart(ms);
     const dim = new Date(U.toDate(ms).getFullYear(), U.toDate(ms).getMonth() + 1, 0).getDate();
@@ -79,16 +81,20 @@ const CalView = {
       const wd = (S.settings.weekStart + i) % 7;
       html += '<div class="cm-wd' + (wd === 0 || wd === 6 ? ' we' : '') + '">周' + U.WD[wd] + '</div>';
     }
-    const MAX = 4;
+    // 按格子高度决定显示几条；放不下时留一行给“还有 N 项”
+    const m = isMobile();
+    const room = (height - (m ? 28 : 34)) / rows - (m ? 30 : 38);
+    const fit = Math.max(1, Math.floor((room + 2) / (m ? 18 : 24)));
+    const cut = Math.max(1, Math.floor((room - 17) / (m ? 18 : 24)));
     for (let i = 0; i < rows * 7; i++) {
       const d = U.addDays(start, i);
       const items = map[d] || [];
       const other = d.slice(0, 7) !== ms.slice(0, 7);
       const day = +d.slice(8);
       html += '<div class="cm-cell' + (other ? ' other' : '') + (d === today ? ' today' : '') + '" data-act="cal-cell" data-date="' + d + '" data-drop="date:' + d + '">' +
-        '<div class="cm-num"><span>' + (day === 1 ? (+d.slice(5, 7)) + '月' + day + '日' : day) + '</span></div>' +
-        '<div class="cm-tasks">' + items.slice(0, MAX).map(calChip).join('') +
-        (items.length > MAX ? '<div class="cm-more" data-act="cal-more" data-date="' + d + '">还有 ' + (items.length - MAX) + ' 项</div>' : '') +
+        '<div class="cm-num"><span>' + (day === 1 ? (+d.slice(5, 7)) + (m ? '/1' : '月1日') : day) + '</span></div>' +
+        '<div class="cm-tasks">' + items.slice(0, items.length > fit ? cut : fit).map(calChip).join('') +
+        (items.length > fit ? '<div class="cm-more" data-act="cal-more" data-date="' + d + '">' + (m ? '+' + (items.length - cut) : '还有 ' + (items.length - cut) + ' 项') + '</div>' : '') +
         '</div></div>';
     }
     return html + '</div>';
@@ -109,24 +115,29 @@ const CalView = {
       head += '<div class="wk-dh' + (d === today ? ' today' : '') + '"><span>周' + U.WD[U.dow(d)] + '</span><b>' + (+d.slice(8)) + '</b></div>';
       all += '<div class="wk-ad" data-act="cal-cell" data-date="' + d + '" data-drop="date:' + d + '">' + items.filter((o) => !o.t.dueTime).map(calChip).join('') + '</div>';
       const timed = items.filter((o) => o.t.dueTime);
-      // 简单分栏：同一小时内的任务并排
-      const lanes = [];
-      const placed = timed.map((o) => {
-        const [hh, mm] = o.t.dueTime.split(':').map(Number);
-        const st = hh * 60 + mm;
-        let lane = lanes.findIndex((end) => end <= st);
-        if (lane < 0) { lane = lanes.length; lanes.push(0); }
-        lanes[lane] = st + 55;
-        return { o, st, lane };
+      // 分栏：只有时间真正重叠的一组任务才并排
+      const placed = [];
+      let group = [], lanes = [], groupEnd = -1;
+      timed.map((o) => {
+        const st = U.mins(o.t.dueTime);
+        return { o, st, en: Math.max(st + 30, o.t.endTime ? U.mins(o.t.endTime) : st + 55) };
+      }).sort((a, b) => a.st - b.st).forEach((p) => {
+        if (p.st >= groupEnd) { group = []; lanes = []; groupEnd = -1; }
+        p.lane = lanes.findIndex((end) => end <= p.st);
+        if (p.lane < 0) p.lane = lanes.length;
+        lanes[p.lane] = p.en;
+        groupEnd = Math.max(groupEnd, p.en);
+        group.push(p);
+        group.forEach((x) => { x.n = lanes.length; });
+        placed.push(p);
       });
-      const n = Math.max(1, lanes.length);
       cols += '<div class="wk-col' + (d === today ? ' today' : '') + '" data-act="wk-slot" data-date="' + d + '" data-drop="slot:' + d + '">' +
         placed.map((p) => {
           const t = p.o.t;
-          return '<div class="wk-ev pri-' + t.priority + (t.status === 2 ? ' done' : '') + (p.o.ghost ? ' ghost' : '') + (S.ui.sel === t.id ? ' sel' : '') +
-            '" style="top:' + (p.st / 60 * HOUR_H + 1) + 'px;height:' + (HOUR_H - 4) + 'px;left:calc(' + (p.lane * 100 / n) + '% + 2px);width:calc(' + (100 / n) + '% - 4px)"' +
+          return '<div class="wk-ev pri-' + t.priority + (T.isOpen(t) ? '' : ' done') + (p.o.ghost ? ' ghost' : '') + (S.ui.sel === t.id ? ' sel' : '') +
+            '" style="top:' + (p.st / 60 * HOUR_H + 1) + 'px;height:' + ((p.en - p.st) / 60 * HOUR_H - 2) + 'px;left:calc(' + (p.lane * 100 / p.n) + '% + 2px);width:calc(' + (100 / p.n) + '% - 4px)"' +
             ' data-act="sel" data-id="' + t.id + '"' + (p.o.ghost ? '' : ' data-drag-id="' + t.id + '" draggable="true"') + '>' +
-            '<b>' + U.esc(t.title || '无标题') + '</b><span>' + t.dueTime + '</span></div>';
+            '<b>' + U.esc(t.title || '无标题') + '</b><span>' + timeText(t) + '</span></div>';
         }).join('') +
         (d === today ? '<div class="wk-now" style="top:' + ((new Date().getHours() * 60 + new Date().getMinutes()) / 60 * HOUR_H) + 'px"></div>' : '') +
         '</div>';
@@ -163,6 +174,7 @@ function calAddPop(pt, date, time) {
 }
 
 A['cal-mode'] = (el) => { S.ui.calMode = el.dataset.m; App.refresh(); };
+A['cal-done'] = () => { S.settings.calShowDone = !S.settings.calShowDone; App.refresh(); };
 A['cal-today'] = () => { S.ui.calDate = U.today(); App.refresh(); };
 A['cal-nav'] = (el) => {
   const d = +el.dataset.d;
